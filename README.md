@@ -92,6 +92,23 @@ docker run --rm -it \
 
 基础镜像和APT仓库保持滚动更新。自动重建用于获取上游已发布的更新，不承诺所有漏洞都已有补丁。
 
+## GitHub Release离线镜像
+
+正式版本通过GitHub Releases提供两个架构的独立Docker镜像归档、`SHA256SUMS`及多架构镜像清单。Release从已构建镜像的固定摘要导出，并在对应架构原生运行器上执行`docker load`和完整验证，通过后才发布。
+
+下载示例（私有仓库需要先登录`gh`）：
+
+```sh
+# x86_64；aarch64把下面的amd64改成arm64
+gh release download v1.0.0 --repo tffinder/jdk21-base \
+  --pattern '*linux-amd64.tar.gz' --pattern SHA256SUMS
+grep 'linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+docker load -i jdk21-base-v1.0.0-linux-amd64.tar.gz
+docker run --rm jdk21-base:v1.0.0 java -version
+```
+
+在线也可以拉取对应固定版本：`ghcr.io/tffinder/jdk21-base:v1.0.0`。发布新版本时，在`Publish offline image release`工作流中填写新的`version`、已验证的多架构`image_digest`及对应完整`source_commit`；不覆盖已有Release。
+
 ## 本地构建
 
 ```sh
