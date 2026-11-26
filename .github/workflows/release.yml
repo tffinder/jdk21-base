@@ -83,7 +83,7 @@ jobs:
           docker save "jdk21-base:$VERSION" "$IMAGE_NAME:$VERSION" \
             | gzip -1 -n > "dist/$archive"
           gzip -t "dist/$archive"
-          docker image rm "jdk21-base:$VERSION" "$IMAGE_NAME:$VERSION" "$ref"
+          docker image rm "jdk21-base:$VERSION" "$IMAGE_NAME:$VERSION"
           docker load --input "dist/$archive"
           [[ "$(docker image inspect "jdk21-base:$VERSION" --format '{{.Id}}')" == "$image_id" ]]
           docker run --rm --platform "linux/$ARCH" \
