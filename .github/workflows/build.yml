@@ -1,0 +1,173 @@
+name: Build and publish JDK 21 base image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jdk21-image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/tffinder/jdk21-base
+  DOCKER_BUILD_RECORD_UPLOAD: 'false'
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build native image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          pull: true
+          load: true
+          push: false
+          provenance: false
+          tags: jdk21-base:test-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=jdk21-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=jdk21-${{ matrix.arch }}
+
+      - name: Verify JDK and every requested utility
+        shell: bash
+        run: |
+          docker run --rm \
+            --platform '${{ matrix.platform }}' \
+            --volume "$PWD/tests/smoke.sh:/tmp/smoke.sh:ro" \
+            'jdk21-base:test-${{ matrix.arch }}' \
+            bash /tmp/smoke.sh '${{ matrix.arch }}' \
+            | tee "$RUNNER_TEMP/smoke-${{ matrix.arch }}.log"
+          {
+            printf '### %s smoke test\n\n```text\n' '${{ matrix.platform }}'
+            cat "$RUNNER_TEMP/smoke-${{ matrix.arch }}.log"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push tested image and record its content digest
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ref="$IMAGE_NAME:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+          docker tag "jdk21-base:test-$ARCH" "$ref"
+          docker push "$ref"
+          repo_digest="$(docker image inspect "$ref" --format '{{index .RepoDigests 0}}')"
+          digest="${repo_digest##*@}"
+          [[ "$repo_digest" == "$IMAGE_NAME@"* ]]
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+          printf 'Published `%s@%s`\n' "$IMAGE_NAME" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload architecture digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish and verify multi-architecture tags
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download tested architecture digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge tested images and verify both architectures
+        shell: bash
+        run: |
+          mapfile -t digests < <(find "$RUNNER_TEMP/digests" -maxdepth 1 -type f -printf '%f\n' | sort)
+          [[ "${#digests[@]}" -eq 2 ]]
+          sources=()
+          for digest in "${digests[@]}"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+            sources+=("$IMAGE_NAME@sha256:$digest")
+          done
+          dated_tag="21-$(date -u +%Y%m%d)"
+          sha_tag="sha-${GITHUB_SHA:0:12}"
+          docker buildx imagetools create \
+            --tag "$IMAGE_NAME:21" \
+            --tag "$IMAGE_NAME:latest" \
+            --tag "$IMAGE_NAME:21-jdk-noble" \
+            --tag "$IMAGE_NAME:$dated_tag" \
+            --tag "$IMAGE_NAME:$sha_tag" \
+            "${sources[@]}"
+          docker buildx imagetools inspect "$IMAGE_NAME:21" --raw \
+            | tee "$RUNNER_TEMP/manifest.json"
+          jq --exit-status \
+            '([.manifests[].platform | .os + "/" + .architecture] | sort) == ["linux/amd64", "linux/arm64"]' \
+            "$RUNNER_TEMP/manifest.json"
+          {
+            printf '## Published JDK 21 image\n\n'
+            printf 'Platforms: `linux/amd64`, `linux/arm64`\n\n'
+            printf 'Tags: `21`, `latest`, `21-jdk-noble`, `%s`, `%s`\n\n' "$dated_tag" "$sha_tag"
+            printf '```sh\ndocker pull %s:21\n```\n\n' "$IMAGE_NAME"
+            printf 'Private packages require a GHCR login with `read:packages` permission.\n\n'
+            printf '```text\n'
+            docker buildx imagetools inspect "$IMAGE_NAME:21"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
