@@ -6,7 +6,7 @@ actual_arch="$(dpkg --print-architecture)"
 [[ "$actual_arch" == "$expected_arch" ]]
 printf 'Architecture: %s (%s)\n' "$actual_arch" "$(uname -m)"
 
-for tool in java javac jar jcmd fping nc telnet tcpdump snmpwalk vim ps netstat; do
+for tool in java javac jar jcmd fping nc telnet ssh tcpdump snmpwalk vim ps netstat; do
   command -v "$tool"
 done
 
@@ -34,10 +34,11 @@ fping -4 -c 1 -t 2000 127.0.0.1
 nc -h > "$workdir/nc-version.txt" 2>&1
 grep -F 'OpenBSD netcat' "$workdir/nc-version.txt"
 telnet --version
+ssh -V
 snmpwalk -V
 vim --version
 ps -p 1 -o pid,comm
 netstat -an
 tcpdump --version
 tcpdump -D
-printf '\nPASS: JDK 21 compilation/runtime and every requested tool on %s\n' "$actual_arch"
+printf '\nPASS: BiSheng JDK 21 and every requested tool on %s\n' "$actual_arch"

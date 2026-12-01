@@ -1,4 +1,4 @@
-name: Build and publish JDK 21 base image
+name: Build and release BiSheng JDK 21 on Debian
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: jdk21-image-${{ github.ref }}
+  group: bisheng-jdk21-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -20,10 +20,26 @@ env:
   DOCKER_BUILD_RECORD_UPLOAD: 'false'
 
 jobs:
+  resolve:
+    name: Resolve newest upstream JDK
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      mirror: ${{ steps.upstream.outputs.mirror }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find newest BiSheng JDK 21 release for both architectures
+        id: upstream
+        run: python3 scripts/resolve-upstream.py
+
   build:
     name: Build and test (${{ matrix.arch }})
+    needs: resolve
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       packages: write
@@ -32,9 +48,11 @@ jobs:
       matrix:
         include:
           - arch: amd64
+            upstream_arch: x64
             platform: linux/amd64
             runner: ubuntu-24.04
           - arch: arm64
+            upstream_arch: aarch64
             platform: linux/arm64
             runner: ubuntu-24.04-arm
     steps:
@@ -42,6 +60,23 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Download and verify the official BiSheng JDK archive
+        shell: bash
+        env:
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+          UPSTREAM_ARCH: ${{ matrix.upstream_arch }}
+          MIRROR: ${{ needs.resolve.outputs.mirror }}
+        run: |
+          archive="bisheng-jdk-${UPSTREAM_VERSION}-linux-${UPSTREAM_ARCH}.tar.gz"
+          curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
+            "${MIRROR}${archive}" --output bisheng-jdk.tar.gz
+          curl --fail --location --retry 3 --retry-all-errors --silent --show-error \
+            "${MIRROR}${archive}.sha256" --output bisheng-jdk.tar.gz.sha256
+          expected="$(awk 'NR == 1 { print $1 }' bisheng-jdk.tar.gz.sha256)"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$expected" bisheng-jdk.tar.gz | sha256sum --check --strict
+          printf 'Verified %s for %s\n' "$archive" '${{ matrix.platform }}' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -55,13 +90,17 @@ jobs:
           load: true
           push: false
           provenance: false
+          build-args: |
+            BISHENG_VERSION=${{ needs.resolve.outputs.version }}
+            CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
           tags: jdk21-base:test-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=jdk21-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=jdk21-${{ matrix.arch }}
+            org.opencontainers.image.version=${{ needs.resolve.outputs.version }}
+          cache-from: type=gha,scope=bisheng-jdk21-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=bisheng-jdk21-${{ matrix.arch }}
 
-      - name: Verify JDK and every requested utility
+      - name: Verify JDK and requested utilities
         shell: bash
         run: |
           docker run --rm \
@@ -84,11 +123,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push tested image and record its content digest
+      - name: Push tested architecture image and record digest
         if: github.event_name != 'pull_request'
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           ref="$IMAGE_NAME:build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
           docker tag "jdk21-base:test-$ARCH" "$ref"
@@ -100,6 +140,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${digest#sha256:}"
           printf 'Published `%s@%s`\n' "$IMAGE_NAME" "$digest" >> "$GITHUB_STEP_SUMMARY"
+          printf 'BiSheng JDK version: `%s`\n' "$UPSTREAM_VERSION" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload architecture digest
         if: github.event_name != 'pull_request'
@@ -111,16 +152,18 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish and verify multi-architecture tags
+    name: Publish and verify multi-architecture image
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
     steps:
-      - name: Download tested architecture digests
+      - name: Download both tested architecture digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digests-*
@@ -138,7 +181,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Merge tested images and verify both architectures
+        id: publish
         shell: bash
+        env:
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           mapfile -t digests < <(find "$RUNNER_TEMP/digests" -maxdepth 1 -type f -printf '%f\n' | sort)
           [[ "${#digests[@]}" -eq 2 ]]
@@ -152,22 +198,211 @@ jobs:
           docker buildx imagetools create \
             --tag "$IMAGE_NAME:21" \
             --tag "$IMAGE_NAME:latest" \
-            --tag "$IMAGE_NAME:21-jdk-noble" \
+            --tag "$IMAGE_NAME:21-trixie" \
+            --tag "$IMAGE_NAME:$UPSTREAM_VERSION" \
             --tag "$IMAGE_NAME:$dated_tag" \
             --tag "$IMAGE_NAME:$sha_tag" \
             "${sources[@]}"
-          docker buildx imagetools inspect "$IMAGE_NAME:21" --raw \
-            | tee "$RUNNER_TEMP/manifest.json"
+          docker buildx imagetools inspect "$IMAGE_NAME:$UPSTREAM_VERSION" --raw \
+            | tee "$RUNNER_TEMP/image-manifest.json"
           jq --exit-status \
             '([.manifests[].platform | .os + "/" + .architecture] | sort) == ["linux/amd64", "linux/arm64"]' \
-            "$RUNNER_TEMP/manifest.json"
+            "$RUNNER_TEMP/image-manifest.json"
+          digest="$(docker buildx imagetools inspect "$IMAGE_NAME:$UPSTREAM_VERSION" --format '{{.Digest}}')"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
           {
-            printf '## Published JDK 21 image\n\n'
+            printf '## Published BiSheng JDK %s on Debian 13\n\n' "$UPSTREAM_VERSION"
             printf 'Platforms: `linux/amd64`, `linux/arm64`\n\n'
-            printf 'Tags: `21`, `latest`, `21-jdk-noble`, `%s`, `%s`\n\n' "$dated_tag" "$sha_tag"
+            printf 'Tags: `21`, `latest`, `21-trixie`, `%s`\n\n' "$UPSTREAM_VERSION"
             printf '```sh\ndocker pull %s:21\n```\n\n' "$IMAGE_NAME"
-            printf 'Private packages require a GHCR login with `read:packages` permission.\n\n'
+            printf 'Image digest: `%s`\n\n' "$digest"
             printf '```text\n'
-            docker buildx imagetools inspect "$IMAGE_NAME:21"
+            docker buildx imagetools inspect "$IMAGE_NAME:$UPSTREAM_VERSION"
             printf '\n```\n'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified multi-architecture image manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-manifest
+          path: ${{ runner.temp }}/image-manifest.json
+          if-no-files-found: error
+          retention-days: 2
+
+  release-check:
+    name: Check whether the upstream version already has a release
+    if: github.event_name != 'pull_request'
+    needs: [resolve, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      create: ${{ steps.check.outputs.create }}
+    steps:
+      - name: Check release tag
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          tag="v${UPSTREAM_VERSION}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'create=false' >> "$GITHUB_OUTPUT"
+            echo "Release $tag already exists; rolling image tags were refreshed."
+          else
+            echo 'create=true' >> "$GITHUB_OUTPUT"
+            echo "Release $tag will be created after offline archives pass verification."
+          fi
+
+  export-release-images:
+    name: Export and verify release image (${{ matrix.arch }})
+    if: needs.release-check.outputs.create == 'true'
+    needs: [resolve, publish, release-check]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Check out source for smoke tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Export, reload and verify the image archive
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+          IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+        run: |
+          ref="$IMAGE_NAME@$IMAGE_DIGEST"
+          docker pull --platform "linux/$ARCH" "$ref"
+          [[ "$(docker image inspect "$ref" --format '{{.Architecture}}')" == "$ARCH" ]]
+          image_id="$(docker image inspect "$ref" --format '{{.Id}}')"
+          docker image tag "$ref" "jdk21-base:$UPSTREAM_VERSION"
+          docker image tag "$ref" "$IMAGE_NAME:$UPSTREAM_VERSION"
+          mkdir -p dist
+          archive="jdk21-base-${UPSTREAM_VERSION}-linux-${ARCH}.tar.gz"
+          docker save "jdk21-base:$UPSTREAM_VERSION" "$IMAGE_NAME:$UPSTREAM_VERSION" \
+            | gzip -1 -n > "dist/$archive"
+          gzip -t "dist/$archive"
+          docker image rm "jdk21-base:$UPSTREAM_VERSION" "$IMAGE_NAME:$UPSTREAM_VERSION"
+          docker load --input "dist/$archive"
+          [[ "$(docker image inspect "jdk21-base:$UPSTREAM_VERSION" --format '{{.Id}}')" == "$image_id" ]]
+          docker run --rm --platform "linux/$ARCH" \
+            --volume "$PWD/tests/smoke.sh:/tmp/smoke.sh:ro" \
+            "jdk21-base:$UPSTREAM_VERSION" bash /tmp/smoke.sh "$ARCH" \
+            | tee "$RUNNER_TEMP/release-smoke-$ARCH.log"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          {
+            printf '### Verified offline archive: linux/%s\n\n' "$ARCH"
+            printf '```text\n'
+            cat "$RUNNER_TEMP/release-smoke-$ARCH.log"
+            cat "dist/$archive.sha256"
+            printf '\n```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified offline archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-${{ matrix.arch }}
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 2
+
+  publish-release:
+    name: Publish GitHub Release
+    if: needs.release-check.outputs.create == 'true'
+    needs: [resolve, publish, release-check, export-release-images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      UPSTREAM_VERSION: ${{ needs.resolve.outputs.version }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Download both verified offline archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: offline-*
+          merge-multiple: true
+          path: dist
+
+      - name: Download verified multi-architecture image manifest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-manifest
+          path: dist
+
+      - name: Create checksums and publish release
+        shell: bash
+        run: |
+          cd dist
+          cat ./*.tar.gz.sha256 > SHA256SUMS
+          [[ "$(wc -l < SHA256SUMS)" -eq 2 ]]
+          sha256sum --check --strict SHA256SUMS
+          jq --exit-status \
+            '([.manifests[].platform | .os + "/" + .architecture] | sort) == ["linux/amd64", "linux/arm64"]' \
+            image-manifest.json
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          ## BiSheng JDK 21 运维基础镜像 ${UPSTREAM_VERSION}
+
+          基于Debian 13（trixie）和毕昇JDK ${UPSTREAM_VERSION}，支持x86_64（linux/amd64）与aarch64（linux/arm64）。
+
+          镜像包含：vim、fping、snmpwalk、tcpdump、ssh客户端、telnet，以及完整JDK工具链。
+          二进制来自[华为云毕昇JDK镜像](https://mirrors.huaweicloud.com/kunpeng/archive/compiler/bisheng_jdk/)，已校验上游SHA-256。
+
+          ## 离线安装
+
+          下载与目标机器架构对应的tar.gz附件和SHA256SUMS，校验后导入：
+
+          \`\`\`sh
+          grep 'linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+          docker load -i jdk21-base-${UPSTREAM_VERSION}-linux-amd64.tar.gz
+          docker run --rm jdk21-base:${UPSTREAM_VERSION} java -version
+          \`\`\`
+
+          aarch64机器将上面的amd64替换成arm64。
+
+          ## 在线镜像
+
+          \`\`\`sh
+          docker pull ${IMAGE_NAME}:${UPSTREAM_VERSION}
+          \`\`\`
+
+          GHCR镜像清单摘要：\`${IMAGE_DIGEST}\`
+          镜像构建源码提交：\`${GITHUB_SHA}\`
+          Release工作流：https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+          cd ..
+          gh release create "v${UPSTREAM_VERSION}" \
+            "dist/jdk21-base-${UPSTREAM_VERSION}-linux-amd64.tar.gz" \
+            "dist/jdk21-base-${UPSTREAM_VERSION}-linux-arm64.tar.gz" \
+            dist/SHA256SUMS dist/image-manifest.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "BiSheng JDK 21 Debian 13 ${UPSTREAM_VERSION}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --latest
+          gh release view "v${UPSTREAM_VERSION}" --repo "$GITHUB_REPOSITORY" \
+            --json url,tagName,isDraft,isPrerelease,assets >> "$GITHUB_STEP_SUMMARY"

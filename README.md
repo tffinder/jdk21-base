@@ -1,129 +1,75 @@
-# JDK 21 运维基础镜像
+# BiSheng JDK 21 on Debian 13
 
-基于官方`eclipse-temurin:21-jdk-noble`（Ubuntu 24.04），包含完整Eclipse Temurin JDK 21和常用网络、进程排查工具。
+双架构运维基础镜像：Debian 13（trixie）+ 毕昇JDK 21，面向`linux/amd64`（x86_64）和`linux/arm64`（aarch64）。上游发行包通过华为云镜像下载并校验SHA-256。
 
-镜像：`ghcr.io/tffinder/jdk21-base:21`
+- GitHub仓库：<https://github.com/tffinder/jdk21-base>
+- 容器镜像：`ghcr.io/tffinder/jdk21-base`
+- 毕昇JDK上游代码：<https://github.com/openeuler-mirror/bishengjdk-21>
+- 上游二进制与SHA-256：<https://mirrors.huaweicloud.com/kunpeng/archive/compiler/bisheng_jdk/>
+- Debian 13发行信息：<https://www.debian.org/releases/trixie/index.zh-cn.html>
 
-支持`linux/amd64`（x86_64）和`linux/arm64`（aarch64）。同一个标签自动匹配宿主机架构。
+## 内容
 
-## 已安装工具
-
-| 命令 | Ubuntu软件包 |
+| 命令 | Debian软件包 / 来源 |
 | --- | --- |
-| `java`、`javac`、`jar`、`jcmd` | 官方Temurin JDK 21基础镜像 |
-| `fping` | `fping` |
-| `nc` | `netcat-openbsd` |
-| `telnet` | `inetutils-telnet` |
-| `tcpdump` | `tcpdump` |
-| `snmpwalk` | `snmp` |
+| `java`、`javac`、`jar`、`jcmd` | 毕昇JDK 21 |
 | `vim` | `vim` |
-| `ps` | `procps` |
-| `netstat` | `net-tools` |
+| `fping` | `fping` |
+| `snmpwalk` | `snmp` |
+| `tcpdump` | `tcpdump` |
+| `ssh` | `openssh-client` |
+| `telnet` | `inetutils-telnet` |
+| `nc`、`ps`、`netstat` | `netcat-openbsd`、`procps`、`net-tools` |
 
-另外保留CA证书，便于HTTPS访问。`telent`按`telnet`处理。
+基础镜像使用`debian:trixie-slim`。BiSheng JDK支持Linux/x86_64与Linux/AArch64；镜像由对应架构的原生GitHub Actions运行器构建与测试。
 
-## 拉取和运行
-
-仓库和GHCR包初始为私有。首次拉取前，使用有包访问权限的GitHub账号登录。`GHCR_TOKEN`应为包含`read:packages`权限的GitHub classic PAT；不要把令牌提交到仓库。
+## 使用
 
 ```sh
-printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u tffinder --password-stdin
+# 拉取滚动版（自动匹配本机CPU架构）
 docker pull ghcr.io/tffinder/jdk21-base:21
+
 docker run --rm ghcr.io/tffinder/jdk21-base:21 java -version
-docker run --rm -it ghcr.io/tffinder/jdk21-base:21
 ```
 
-如需显式指定架构：
+显式指定架构：
 
 ```sh
 docker pull --platform linux/amd64 ghcr.io/tffinder/jdk21-base:21
 docker pull --platform linux/arm64 ghcr.io/tffinder/jdk21-base:21
 ```
 
-指定架构拉取不要求宿主机相同架构，但运行时需要原生支持或配置好模拟器。
+容器包的匿名拉取权限由GHCR包可见性决定；如果包仍为私有，需要先登录有权限的GitHub账号。抓包及ICMP诊断可能需要额外容器能力，例如`--cap-add NET_RAW --cap-add NET_ADMIN`；不建议使用`--privileged`。
 
-## 作为应用基础镜像
+## 自动构建与发布
 
-```dockerfile
-FROM ghcr.io/tffinder/jdk21-base:21
-WORKDIR /opt/app
-COPY app.jar ./app.jar
-CMD ["java", "-jar", "app.jar"]
-```
+工作流：`.github/workflows/build.yml`。每周一UTC 03:17（北京时间11:17）及推送到`main`时，工作流会：
 
-保留上游Temurin的证书初始化入口。默认用户为root，方便诊断；部署应用时可按需通过`USER`切换到非root用户，并确保文件权限正确。
+1. 扫描华为云毕昇JDK目录，选择同时提供x64和aarch64安装包及SHA-256文件的最新JDK 21版本。
+2. 分别在原生amd64和arm64运行器下载、校验并构建Debian镜像。
+3. 验证架构、JDK 21编译与运行、`vim`、`fping`、`snmpwalk`、`tcpdump`、`ssh`和`telnet`等命令。
+4. 两个架构都通过后，发布GHCR多架构标签。首次发现某个上游JDK版本时，另行生成经加载和冒烟测试的离线镜像归档，并创建同版本GitHub Release。
 
-## 抓包
+滚动标签：`21`、`latest`、`21-trixie`。每个上游版本同时有精确标签（例如`21.0.9-b11`）；Release标签为`v<上游版本>`。周度构建会刷新滚动标签以获取Debian安全更新，但不会覆盖已存在的同版本Release。
 
-```sh
-docker run --rm -it \
-  --network container:YOUR_CONTAINER \
-  --cap-add NET_RAW --cap-add NET_ADMIN \
-  ghcr.io/tffinder/jdk21-base:21 \
-  tcpdump -i any -nn
-```
-
-这里抓取目标容器网络命名空间内的流量。根据容器平台的安全策略，`tcpdump`和`fping`可能需要额外网络权限；无需使用`--privileged`。
-
-## 镜像标签
-
-| 标签 | 含义 |
-| --- | --- |
-| `21` | 推荐使用的JDK 21滚动标签 |
-| `latest` | 与`21`相同 |
-| `21-jdk-noble` | 明确标识JDK和系统系列 |
-| `21-YYYYMMDD` | 构建日期（UTC）；同一天重建会更新 |
-| `sha-<12位提交SHA>` | 源码提交；定时重建同一提交也会更新 |
-| `build-<run_id>-<attempt>-amd64`、`build-<run_id>-<attempt>-arm64` | 每次构建的独立架构标签 |
-
-需要固定部署内容时使用`ghcr.io/tffinder/jdk21-base@sha256:...`，摘要见对应GitHub Actions运行摘要。
-
-## 自动构建与验证
-
-工作流：`.github/workflows/build.yml`。
-
-- 推送`main`、手动触发或每周一UTC 03:17（北京时间11:17）重建。
-- Pull Request构建并验证，不登录GHCR、不发布镜像。
-- 在`ubuntu-24.04`和`ubuntu-24.04-arm`原生运行器上分别构建、测试。
-- 先验证CPU架构、JDK 21编译和运行、全部工具的可执行性，以及本机ICMP和网络接口查询。
-- 仅两架构均通过后合并统一标签，并检查镜像清单恰好包含`linux/amd64`和`linux/arm64`。
-- 使用GitHub自动提供的`GITHUB_TOKEN`推送GHCR，无需额外配置推送密钥。
-- 第三方Actions固定到提交SHA；APT索引在安装后清理。
-
-基础镜像和APT仓库保持滚动更新。自动重建用于获取上游已发布的更新，不承诺所有漏洞都已有补丁。
-
-## GitHub Release离线镜像
-
-正式版本通过GitHub Releases提供两个架构的独立Docker镜像归档、`SHA256SUMS`及多架构镜像清单。Release从已构建镜像的固定摘要导出，并在对应架构原生运行器上执行`docker load`和完整验证，通过后才发布。
-
-下载示例（私有仓库需要先登录`gh`）：
+Release附件包含amd64和arm64的Docker镜像归档、`SHA256SUMS`与镜像清单。离线导入示例：
 
 ```sh
-# x86_64；aarch64把下面的amd64改成arm64
-gh release download v1.0.0 --repo tffinder/jdk21-base \
-  --pattern '*linux-amd64.tar.gz' --pattern SHA256SUMS
-grep 'linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
-docker load -i jdk21-base-v1.0.0-linux-amd64.tar.gz
-docker run --rm jdk21-base:v1.0.0 java -version
+# 下载对应架构的tar.gz和SHA256SUMS后
+sha256sum --check SHA256SUMS
+docker load -i jdk21-base-<版本>-linux-amd64.tar.gz
+docker run --rm jdk21-base:<版本> java -version
 ```
-
-在线也可以拉取对应固定版本：`ghcr.io/tffinder/jdk21-base:v1.0.0`。发布新版本时，在`Publish offline image release`工作流中填写新的`version`、已验证的多架构`image_digest`及对应完整`source_commit`；不覆盖已有Release。
 
 ## 本地构建
 
-```sh
-docker build --pull -t jdk21-base:local .
-docker run --rm \
-  -v "$PWD/tests/smoke.sh:/tmp/smoke.sh:ro" \
-  jdk21-base:local bash /tmp/smoke.sh amd64
-```
-
-ARM64本机把最后的`amd64`改为`arm64`。多架构直接推送：
+先从上游目录选择当前版本、下载与本机架构匹配的`bisheng-jdk-<版本>-linux-<x64或aarch64>.tar.gz`，按同目录的`.sha256`文件校验，并将归档放在仓库根目录、命名为`bisheng-jdk.tar.gz`。随后执行：
 
 ```sh
-docker buildx build --pull \
-  --platform linux/amd64,linux/arm64 \
-  -t ghcr.io/tffinder/jdk21-base:21 --push .
+docker build --build-arg BISHENG_VERSION=<版本> -t jdk21-base:local .
+docker run --rm jdk21-base:local java -version
 ```
 
-此手动命令需要已配置好对应架构的构建器或模拟器，并登录GHCR；正式发布建议使用会先运行验证的GitHub Actions。
+## 上游许可与来源
+
+毕昇JDK是openEuler社区维护的华为JDK开源发行版，使用GPLv2 with Classpath Exception。请保留镜像中上游归档附带的许可证与版权文件，并按上游许可证使用和再分发。上游平台支持与许可证信息见[openEuler毕昇JDK项目页](https://www.openeuler.org/zh/other/projects/bishengjdk/)和[上游源码仓库](https://github.com/openeuler-mirror/bishengjdk-21)。
