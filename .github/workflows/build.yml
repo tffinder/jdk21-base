@@ -208,7 +208,7 @@ jobs:
           jq --exit-status \
             '([.manifests[].platform | .os + "/" + .architecture] | sort) == ["linux/amd64", "linux/arm64"]' \
             "$RUNNER_TEMP/image-manifest.json"
-          digest="$(docker buildx imagetools inspect "$IMAGE_NAME:$UPSTREAM_VERSION" --format '{{.Digest}}')"
+          digest="$(docker buildx imagetools inspect "$IMAGE_NAME:$UPSTREAM_VERSION" --format '{{.Manifest.Digest}}')"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           {
